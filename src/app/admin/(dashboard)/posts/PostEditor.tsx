@@ -7,7 +7,7 @@ import { deletePost, savePost, uploadPostImage } from './actions';
 import { MarkdownField } from './MarkdownField';
 import { InlineMd, PostBody, type ServiceLookup } from '@/components/PostBody';
 import { Faq } from '@/components/Faq';
-import { detectSections, normalizeMarkdown, parseFrontMatter, type FrontMatter } from '@/lib/post-import';
+import { detectSections, normalizeMarkdown, parseFrontMatter, parseServiceRef, type FrontMatter } from '@/lib/post-import';
 import {
   SERVICE_SECTIONS, checkExtraJsonLd, displayStatus, isLive, seoChecklist, slugify,
   type Lang, type PostImage, type PostLang, type PostRow, type PostStatus,
@@ -30,6 +30,29 @@ export type EditorProps = {
   categories: Record<Lang, string[]>;
   whatsapp: Record<Lang, string>;
 };
+
+/** What an import filled, per tab, and what is still to do. */
+type ImportReport = {
+  lang: Lang;
+  content: string[]; media: string[]; seo: string[]; settings: string[];
+  warnings: string[]; missing: string[];
+};
+
+/* A copy of the form in this browser, so a crash, a closed tab or a failed
+   save never loses what was typed. Cleared after a successful save. */
+const backupKey = (id: string | null) => `starsolution:post-backup:${id ?? 'new'}`;
+function readBackup(id: string | null): { at: number; row: PostRow } | null {
+  try { const v = window.localStorage.getItem(backupKey(id)); return v ? JSON.parse(v) : null; } catch { return null; }
+}
+function writeBackup(id: string | null, row: PostRow) {
+  try { window.localStorage.setItem(backupKey(id), JSON.stringify({ at: Date.now(), row })); } catch { /* storage full or blocked */ }
+}
+function clearBackup(id: string | null) {
+  try { window.localStorage.removeItem(backupKey(id)); window.localStorage.removeItem(backupKey(null)); } catch { /* ignore */ }
+}
+
+/** A stored timestamp as a datetime-local value, or '' if it is not a valid date (never throws). */
+const localOrEmpty = (iso: string | null) => (iso && !Number.isNaN(Date.parse(iso)) ? cairoLocalOf(iso) : '');
 
 function Counter({ value, min, max }: { value: string; min: number; max: number }) {
   const n = value.length;
@@ -62,8 +85,23 @@ export function PostEditor({ id: initialId, initial, authors, services, categori
   const [message, setMessage] = React.useState<{ ok?: string; error?: string }>({});
   const [pending, startTransition] = React.useTransition();
   const [uploading, setUploading] = React.useState<string | null>(null);
+  const [importReport, setImportReport] = React.useState<ImportReport | null>(null);
+  const [restore, setRestore] = React.useState<{ at: number; row: PostRow } | null>(null);
 
   const dirty = JSON.stringify(row) !== saved;
+
+  // Offer the browser copy if it differs from what was loaded.
+  React.useEffect(() => {
+    const b = readBackup(initialId);
+    if (b && JSON.stringify(b.row) !== JSON.stringify(initial)) setRestore(b);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // Keep the browser copy current while there are unsaved changes.
+  React.useEffect(() => {
+    if (!dirty) return;
+    const t = window.setTimeout(() => writeBackup(id, row), 600);
+    return () => window.clearTimeout(t);
+  }, [row, dirty, id]);
   React.useEffect(() => {
     const warn = (e: BeforeUnloadEvent) => { if (dirty) { e.preventDefault(); e.returnValue = ''; } };
     window.addEventListener('beforeunload', warn);
@@ -82,94 +120,162 @@ export function PostEditor({ id: initialId, initial, authors, services, categori
   };
 
   /**
-   * A whole article into the Body: an .md file (front matter fills slug,
-   * language and focus keyword; a leading "# Title" fills an empty title) or
-   * converted HTML. FAQ / Sources / "Short answer" sections are offered to
-   * their own fields, with a confirmation, before anything moves.
+   * A whole article: an .md file (its front matter fills fields in every tab;
+   * "# Title" fills the title) or converted HTML. The Short answer, FAQ,
+   * Sources and closing CTA sections are offered to their own fields with one
+   * confirmation. Only the file's language is written: importing the second
+   * language never turns off or overwrites the first. Ends with a report of
+   * what was filled per tab and what is still missing.
    */
   const handleImport = (text: string, kind: 'md' | 'html') => {
-    const { meta, body: raw } = kind === 'md' ? parseFrontMatter(text) : { meta: {} as FrontMatter, body: text };
+    const { meta, body: raw } = kind === 'md' ? parseFrontMatter(text) : { meta: { unknown: [], invalid: [] } as FrontMatter, body: text };
     const target: Lang = meta.locale ?? lang;
+    const other: Lang = target === 'en' ? 'ar' : 'en';
     const current = row[target];
-    if (current.body.trim() && !window.confirm(`Replace the current ${LANG_NAME[target]} body with the imported article?`)) return;
+    if (current.body.trim() && !window.confirm(`Replace the current ${LANG_NAME[target]} version with the imported article?`)) return;
 
     const { body: normalized, title } = normalizeMarkdown(raw);
     const found = detectSections(normalized);
     let move = false;
     if (found.found.length) {
-      const replacing = [
-        found.faq.length && current.faq.length ? 'FAQ' : '',
-        found.sources.length && current.sources.length ? 'Sources' : '',
-        found.summary.length && current.summary.length ? 'Short answer' : '',
-        found.cta && (current.cta.heading || current.cta.text || current.cta.button_label) ? 'CTA block' : '',
-      ].filter(Boolean);
       move = window.confirm(
-        `Found in the article:\n• ${found.found.join('\n• ')}\n\nMove them into their fields?`
-        + (replacing.length ? `\n(This replaces the current ${replacing.join(', ')}.)` : '')
+        `Found in the ${LANG_NAME[target]} article:\n• ${found.found.join('\n• ')}\n\nMove them into their fields?`
         + '\n\nCancel keeps everything in the body.',
       );
     }
 
+    const report: ImportReport = { lang: target, content: [], media: [], seo: [], settings: [], warnings: [], missing: [] };
     const patch: Partial<PostLang> = { body: move ? found.body : normalized };
-    if (move && found.faq.length) { patch.faq = found.faq; patch.faq_title = found.faqTitle; }
-    if (move && found.sources.length) patch.sources = found.sources;
+    report.content.push(`${LANG_NAME[target]} body`);
+
+    const newTitle = title || meta.title;
+    if (newTitle) { patch.title = newTitle; report.content.push('Title (H1)'); }
+    if (meta.subtitle) { patch.subtitle = meta.subtitle; report.content.push('Subtitle'); }
+    if (meta.category) { patch.category = meta.category; report.content.push('Category'); }
     if (move && found.summary.length) {
       patch.summary = found.summary;
       setSummaryText((s) => ({ ...s, [target]: found.summary.join('\n') }));
+      report.content.push(`Short answer (${found.summary.length})`);
     }
-    if (move && found.cta) patch.cta = found.cta;
-    const newTitle = meta.title || title;
-    if (newTitle && !current.title.trim()) patch.title = newTitle;
-    if (meta.keyword) patch.focus_keyword = meta.keyword;
+    if (move && found.faq.length) { patch.faq = found.faq; patch.faq_title = found.faqTitle; report.content.push(`FAQ (${found.faq.length})`); }
+    if (move && found.sources.length) { patch.sources = found.sources; report.content.push(`Sources (${found.sources.length})`); }
+    if (move && found.cta) { patch.cta = found.cta; report.content.push('CTA block'); }
+    if (meta.cover_alt) { patch.cover_alt = meta.cover_alt; report.media.push(`Cover alt text (${LANG_NAME[target]})`); }
+    if (meta.focus_keyword) { patch.focus_keyword = meta.focus_keyword; report.seo.push('Focus keyword'); }
+    if (meta.meta_title) { patch.meta_title = meta.meta_title; report.seo.push(`Meta title (${meta.meta_title.length})`); }
+    if (meta.meta_description) { patch.meta_description = meta.meta_description; report.seo.push(`Meta description (${meta.meta_description.length})`); }
+    if (meta.og_title) { patch.og_title = meta.og_title; report.seo.push('OG title'); }
+    if (meta.og_description) { patch.og_description = meta.og_description; report.seo.push('OG description'); }
+    if (meta.canonical) { patch.canonical = meta.canonical; report.seo.push('Canonical'); }
+    if (meta.noindex !== undefined) { patch.noindex = meta.noindex; report.seo.push(meta.noindex ? 'noindex' : 'index'); }
 
-    // The imported language is switched on; the other one is switched off if
-    // it has nothing in it yet (a new post starts with both enabled).
-    const other: Lang = target === 'en' ? 'ar' : 'en';
-    setRow((r) => ({
-      ...r,
+    // Shared fields: written only when the file has them.
+    const shared: Partial<PostRow> = {};
+    const otherHasContent = !!(row[other].title.trim() || row[other].body.trim());
+    if (meta.slug) {
+      const s = slugify(meta.slug);
+      if (row.slug && row.slug !== s && otherHasContent) report.warnings.push(`Slug kept as "${row.slug}" (the ${LANG_NAME[other]} version uses it); the file says "${s}".`);
+      else if (s) { shared.slug = s; report.content.push('Slug'); setSlugTouched(true); }
+    } else if (!row.slug && target === 'en' && patch.title) shared.slug = slugify(patch.title);
+    if (meta.tags?.length) {
+      shared.tags = Array.from(new Set([...row.tags, ...meta.tags]));
+      setTagsText(shared.tags.join(', '));
+      report.content.push(`Tags (${meta.tags.length})`);
+    }
+    if (meta.author) {
+      if (authors.some((a) => a.slug === meta.author)) { shared.author_slug = meta.author; report.content.push('Author'); }
+      else report.warnings.push(`Author "${meta.author}" is not a team member slug (${authors.map((a) => a.slug).join(', ')}).`);
+    }
+    if (meta.related_services?.length) {
+      const known = new Set([...Object.keys(services.en), ...Object.keys(services.ar)]);
+      const refs = [...row.related_services];
+      for (const r of meta.related_services) {
+        const ref = parseServiceRef(r);
+        if (!ref || !known.has(`${ref.section}/${ref.slug}`)) { report.warnings.push(`Related service "${r}" was not found.`); continue; }
+        if (!refs.some((x) => x.section === ref.section && x.slug === ref.slug)) refs.push(ref as PostRow['related_services'][number]);
+      }
+      shared.related_services = refs;
+      report.content.push(`Related services (${refs.length})`);
+    }
+    if (meta.status) { shared.status = meta.status; report.settings.push(`Status: ${meta.status}`); }
+    if (meta.publish_at) {
+      shared.publish_at = cairoLocalToIso(meta.publish_at);
+      if (!meta.status) shared.status = 'scheduled';
+      report.settings.push(`Publish at ${meta.publish_at.replace('T', ' ')} Cairo`);
+    }
+    if (meta.published_on) { shared.published_on = meta.published_on; report.settings.push(`Published date ${meta.published_on}`); }
+    if (meta.toc !== undefined) { shared.show_toc = meta.toc; report.settings.push(`Table of contents ${meta.toc ? 'on' : 'off'}`); }
+
+    for (const k of meta.unknown) if (!['page', 'url', 'path', 'placement'].includes(k)) report.warnings.push(`Front-matter field "${k}" is not used.`);
+    for (const v of meta.invalid) report.warnings.push(`Could not read ${v}.`);
+    if (!move && found.found.length) report.warnings.push('Sections were left in the body (import was not confirmed).');
+
+    // The result, for the "still missing" list.
+    const next: PostRow = {
+      ...row, ...shared,
       [`${target}_enabled`]: true,
-      ...(!r[other].title.trim() && !r[other].body.trim() ? { [`${other}_enabled`]: false } : {}),
-      ...(meta.slug ? { slug: slugify(meta.slug) || r.slug } : !r.slug && target === 'en' && patch.title ? { slug: slugify(patch.title) } : {}),
-      [target]: { ...r[target], ...patch },
-    }));
-    if (meta.slug) setSlugTouched(true);
-    setLang(target);
+      // The other language is switched off only if it has nothing in it yet.
+      ...(!otherHasContent ? { [`${other}_enabled`]: false } : {}),
+      [target]: { ...row[target], ...patch },
+    } as PostRow;
+    const t = next[target];
+    if (!next.cover) report.missing.push('Cover image (Media tab)');
+    if (!t.cover_alt.trim()) report.missing.push(`Cover alt text, ${LANG_NAME[target]} (Media tab)`);
+    if (!t.title.trim()) report.missing.push('Title');
+    if (!t.subtitle.trim()) report.missing.push('Subtitle');
+    if (!t.category.trim()) report.missing.push('Category');
+    if (!next.author_slug) report.missing.push('Author');
+    if (!t.meta_title.trim()) report.missing.push('Meta title (SEO tab)');
+    if (!t.meta_description.trim()) report.missing.push('Meta description (SEO tab)');
+    if (!t.focus_keyword.trim()) report.missing.push('Focus keyword (SEO tab)');
+    if (next.status === 'scheduled' && !next.publish_at) report.missing.push('Publish date and time (Settings tab)');
 
-    const filled = [
-      meta.slug && `slug "${meta.slug}"`,
-      meta.locale && `language ${LANG_NAME[meta.locale]}`,
-      meta.keyword && `focus keyword "${meta.keyword}"`,
-      patch.title && 'title',
-      move && found.found.length && found.found.map((f) => f.split(' → ')[0]).join(', '),
-    ].filter(Boolean);
-    setMessage({ ok: `Imported into the ${LANG_NAME[target]} body${filled.length ? `; filled ${filled.join(', ')}` : ''}. Review it, then save.` });
+    setRow(next);
+    setLang(target);
+    setImportReport(report);
+    setMessage({});
   };
 
   const upload = async (file: File, label: string): Promise<PostImage | null> => {
     setUploading(label);
-    const fd = new FormData();
-    fd.set('file', file);
-    const res = await uploadPostImage(fd);
-    setUploading(null);
-    if (res.error) { setMessage({ error: res.error }); return null; }
-    return res.image ?? null;
+    try {
+      const fd = new FormData();
+      fd.set('file', file);
+      const res = await uploadPostImage(fd);
+      if (res.error) { setMessage({ error: res.error }); return null; }
+      return res.image ?? null;
+    } catch {
+      setMessage({ error: 'The upload failed (connection or file too large). Try again; nothing else was lost.' });
+      return null;
+    } finally {
+      setUploading(null);
+    }
   };
 
   const save = React.useCallback(() => {
     setMessage({});
     startTransition(async () => {
-      const res = await savePost(id, row);
-      if (res.error) { setMessage({ error: res.error }); return; }
-      if (res.row) {
-        setRow(res.row);
-        setSaved(JSON.stringify(res.row));
-        setTagsText(res.row.tags.join(', '));
+      try {
+        const res = await savePost(id, row);
+        if (res.error) { setMessage({ error: res.error }); return; }
+        if (res.row) {
+          setRow(res.row);
+          setSaved(JSON.stringify(res.row));
+          setTagsText(res.row.tags.join(', '));
+          setSummaryText({ en: res.row.en.summary.join('\n'), ar: res.row.ar.summary.join('\n') });
+        }
+        clearBackup(id);
+        setMessage({ ok: res.ok });
+        if (!id && res.id) {
+          setId(res.id);
+          // Replace the URL without re-mounting the editor, so nothing on screen is reset.
+          window.history.replaceState(null, '', `/admin/posts/${res.id}`);
+        }
+      } catch (e) {
+        setMessage({ error: `Could not save (${(e as Error)?.message || 'connection problem'}). Your changes are still here and backed up in this browser; try again.` });
       }
-      setMessage({ ok: res.ok });
-      if (!id && res.id) { setId(res.id); router.replace(`/admin/posts/${res.id}`); }
-      router.refresh();
     });
-  }, [id, row, router]);
+  }, [id, row]);
 
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -182,10 +288,15 @@ export function PostEditor({ id: initialId, initial, authors, services, categori
   const remove = () => {
     if (!id || !window.confirm('Delete this post permanently? Its pages will 404.')) return;
     startTransition(async () => {
-      const res = await deletePost(id);
-      if (res.error) { setMessage({ error: res.error }); return; }
-      setSaved(JSON.stringify(row));
-      router.replace('/admin/posts?deleted=1');
+      try {
+        const res = await deletePost(id);
+        if (res.error) { setMessage({ error: res.error }); return; }
+        setSaved(JSON.stringify(row));
+        clearBackup(id);
+        router.replace('/admin/posts?deleted=1');
+      } catch {
+        setMessage({ error: 'Could not delete (connection problem). Try again.' });
+      }
     });
   };
 
@@ -231,6 +342,48 @@ export function PostEditor({ id: initialId, initial, authors, services, categori
 
   return (
     <div className="post-editor">
+      {restore && (
+        <div className="admin-alert is-warn post-restore">
+          <span>Unsaved changes from {new Date(restore.at).toLocaleString()} were found in this browser.</span>
+          <button type="button" className="btn btn-primary btn-sm" onClick={() => {
+            setRow(restore.row);
+            setTagsText(restore.row.tags.join(', '));
+            setSummaryText({ en: restore.row.en.summary.join('\n'), ar: restore.row.ar.summary.join('\n') });
+            setRestore(null);
+          }}>Restore them</button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => { clearBackup(initialId); setRestore(null); }}>Discard</button>
+        </div>
+      )}
+
+      {importReport && (
+        <section className="import-report" aria-label="Import summary">
+          <div className="import-report-head">
+            <h2>Imported the {LANG_NAME[importReport.lang]} version. Review, then save.</h2>
+            <button type="button" className="admin-link" onClick={() => setImportReport(null)}>Close</button>
+          </div>
+          <div className="import-report-grid">
+            {([['Content', importReport.content], ['Media', importReport.media], ['SEO', importReport.seo], ['Settings', importReport.settings]] as const).map(([name, items]) => (
+              <div key={name}>
+                <h3>{name}</h3>
+                <ul>{items.length ? items.map((i) => <li key={i}>✓ {i}</li>) : <li className="admin-muted">Nothing from the file</li>}</ul>
+              </div>
+            ))}
+          </div>
+          {importReport.missing.length > 0 && (
+            <div className="import-report-missing">
+              <strong>Still missing:</strong>
+              <ul>{importReport.missing.map((m) => <li key={m}>{m}</li>)}</ul>
+            </div>
+          )}
+          {importReport.warnings.length > 0 && (
+            <div className="import-report-missing">
+              <strong>Check:</strong>
+              <ul>{importReport.warnings.map((w) => <li key={w}>{w}</li>)}</ul>
+            </div>
+          )}
+        </section>
+      )}
+
       <div className="post-tabs" role="tablist" aria-label="Sections">
         {(['content', 'media', 'seo', 'settings'] as Tab[]).map((t) => (
           <button key={t} type="button" role="tab" aria-selected={tab === t} className={tab === t ? 'is-on' : ''} onClick={() => setTab(t)}>
@@ -337,7 +490,7 @@ export function PostEditor({ id: initialId, initial, authors, services, categori
             <div className="post-repeat post-repeat-row" key={i}>
               <input type="text" placeholder="Title" value={s.title} dir={dir}
                 onChange={(e) => setL(lang, { sources: L.sources.map((x, j) => (j === i ? { ...x, title: e.target.value } : x)) })} />
-              <input type="text" placeholder="https://…" value={s.url} dir="ltr"
+              <input type="text" placeholder="https://… or /solutions/…" value={s.url} dir="ltr"
                 onChange={(e) => setL(lang, { sources: L.sources.map((x, j) => (j === i ? { ...x, url: e.target.value } : x)) })} />
               <button type="button" onClick={() => setL(lang, { sources: L.sources.filter((_, j) => j !== i) })}>Remove</button>
             </div>
@@ -371,7 +524,7 @@ export function PostEditor({ id: initialId, initial, authors, services, categori
             </Field>
             <Field label="Tags (comma-separated)" htmlFor="p-tags" help="Not shown on the page; used to pick related articles.">
               <input id="p-tags" type="text" value={tagsText} dir="ltr"
-                onChange={(e) => { setTagsText(e.target.value); set({ tags: e.target.value.split(',').map((t) => t.trim()).filter(Boolean) }); }} />
+                onChange={(e) => { setTagsText(e.target.value); set({ tags: e.target.value.split(/[,،]/).map((t) => t.trim()).filter(Boolean) }); }} />
             </Field>
             <Field label="Related services" wide help="Shown as links at the end of the post.">
               <div className="post-services">
@@ -517,13 +670,13 @@ export function PostEditor({ id: initialId, initial, authors, services, categori
           </div>
           {row.status === 'scheduled' && (
             <Field label="Publish at (Cairo time)" htmlFor="p-at">
-              <input id="p-at" type="datetime-local" value={row.publish_at ? cairoLocalOf(row.publish_at) : ''}
+              <input id="p-at" type="datetime-local" value={localOrEmpty(row.publish_at)}
                 onChange={(e) => set({ publish_at: e.target.value ? cairoLocalToIso(e.target.value) : null })} />
             </Field>
           )}
           <p className="admin-help">
             Currently: <strong>{status === 'published' ? 'live' : status}</strong>
-            {status === 'scheduled' && row.publish_at ? ` — goes live ${cairoLocalOf(row.publish_at).replace('T', ' ')} Cairo time` : ''}.
+            {status === 'scheduled' && localOrEmpty(row.publish_at) ? ` — goes live ${localOrEmpty(row.publish_at).replace('T', ' ')} Cairo time` : ''}.
             Saving a published post refreshes the post, the blog index, the sitemap and the author&apos;s page at once.
           </p>
 
@@ -533,7 +686,7 @@ export function PostEditor({ id: initialId, initial, authors, services, categori
             </Field>
             <div className="admin-form-field">
               <p className="post-label">Last content update</p>
-              <p className="admin-muted">{row.content_updated_at ? cairoLocalOf(row.content_updated_at).replace('T', ' ') + ' Cairo' : '—'}</p>
+              <p className="admin-muted">{localOrEmpty(row.content_updated_at) ? localOrEmpty(row.content_updated_at).replace('T', ' ') + ' Cairo' : '—'}</p>
               <p className="admin-help">Moves automatically when the text, FAQ, sources, CTA or cover change (not for SEO-only edits).</p>
             </div>
           </div>

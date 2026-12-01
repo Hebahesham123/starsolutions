@@ -12,6 +12,7 @@ const NAV = [
   { group: 'Overview', items: [{ href: '/admin', label: 'Dashboard', icon: 'chart' }] },
   { group: 'Enquiries', items: [{ href: '/admin/leads', label: 'Leads', icon: 'mail' }] },
   { group: 'Blog', items: [{ href: '/admin/posts', label: 'Posts', icon: 'layers' }] },
+  { group: 'Brand', items: [{ href: '/admin/brand', label: 'Brand assets', icon: 'star' }] },
   // Straight from the CMS registry, grouped by each entity's `group`, so a new
   // table appears in the right section the moment it is declared.
   ...entityGroups().map(({ group, items }) => ({
@@ -98,8 +99,8 @@ export function Sidebar({ email, fullName }: { email: string; fullName?: string 
           </div>
 
           <form action={signOut}>
-            <button type="submit" className="admin-signout">
-              <Icon name="left" /> Sign out
+            <button type="submit" className="admin-signout" title="Log out of the dashboard">
+              <Icon name="left" /> Log out
             </button>
           </form>
         </div>

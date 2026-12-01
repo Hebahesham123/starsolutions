@@ -3,6 +3,7 @@
 import { revalidatePath } from 'next/cache';
 import { createClient } from '@/lib/supabase/server';
 import { cairoDateOf, cairoToday } from '@/lib/dates';
+import { absoluteUrl } from '@/lib/post-import';
 import {
   checkExtraJsonLd, isLive, normalizeRow, slugify,
   type Lang, type PostImage, type PostLang, type PostRow,
@@ -43,6 +44,8 @@ function validate(row: PostRow): string | null {
   const langs = enabledLangs(row);
   if (row.status !== 'draft' && langs.length === 0) return 'Enable at least one language before publishing or scheduling.';
   if (row.status === 'scheduled' && !row.publish_at) return 'Pick the date and time to publish.';
+  if (row.publish_at && Number.isNaN(Date.parse(row.publish_at))) return 'The publish date and time is not a valid date.';
+  if (row.published_on && !/^\d{4}-\d{2}-\d{2}$/.test(row.published_on)) return 'The published date must look like 2026-12-03.';
   for (const l of langs) {
     const v = row[l];
     const name = LANG_NAME[l];
@@ -71,16 +74,32 @@ async function refresh(supabase: ReturnType<typeof createClient>, slugs: string[
   revalidatePath('/admin/posts');
 }
 
+/**
+ * Never throws: any unexpected failure comes back as a readable error, so the
+ * editor shows it and keeps what was typed instead of crashing the page.
+ */
 export async function savePost(id: string | null, input: PostRow): Promise<SaveResult> {
+  try {
+    return await savePostUnsafe(id, input);
+  } catch (e) {
+    console.error('savePost failed', e);
+    return { error: `Could not save: ${(e as Error)?.message || 'unexpected error'}. Nothing you typed was lost; try again.` };
+  }
+}
+
+async function savePostUnsafe(id: string | null, input: PostRow): Promise<SaveResult> {
   const { supabase, error: authError } = await requireAdmin();
   if (authError) return { error: authError };
 
   const row = normalizeRow(input as unknown as Record<string, unknown>);
   row.slug = row.slug.trim() || slugify(row.en.title);
-  row.tags = Array.from(new Set(row.tags.map((t) => t.trim().toLowerCase()).filter(Boolean)));
+  // Split on the Arabic comma too, in case a tag arrives unsplit.
+  row.tags = Array.from(new Set(row.tags.flatMap((t) => t.split(/[,،]/)).map((t) => t.trim().toLowerCase()).filter(Boolean)));
   for (const l of LANGS) {
     row[l].summary = row[l].summary.map((s) => s.trim()).filter(Boolean);
     row[l].extra_jsonld = row[l].extra_jsonld.trim();
+    // Our own pages are valid sources: /solutions/… becomes https://www.starsolution.ai/solutions/….
+    row[l].sources = row[l].sources.map((s) => ({ title: s.title.trim(), url: absoluteUrl(s.url) }));
     // Enabled but never written (no title, no body): treated as off, so an
     // untouched language never blocks a save. Only enabled languages are
     // validated below.

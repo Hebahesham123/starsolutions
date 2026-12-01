@@ -1,24 +1,77 @@
 /**
  * Importing a prepared article into the post editor: front matter, Markdown
- * clean-up, and lifting the FAQ / Sources / "Short answer" sections into
- * their own fields. Pure functions (no DOM), shared by the editor and tests.
+ * clean-up, and lifting the Short answer / FAQ / Sources / closing CTA
+ * sections into their own fields. Pure functions (no DOM), shared by the
+ * editor and tests.
  */
 import { attr, parseMarkdown, splitFaq } from './markdown';
-import type { Lang, PostCta, PostFaq, PostSource } from './post-utils';
+import type { Lang, PostCta, PostFaq, PostSource, PostStatus } from './post-utils';
 
-export type FrontMatter = { slug?: string; locale?: Lang; keyword?: string; title?: string };
+export const SITE_ORIGIN = 'https://www.starsolution.ai';
 
-/** Splits "--- key: value … ---" off the top. Understands slug, locale, keyword, title and page (/ar/blog/<slug>). */
+/** Every front-matter field the importer understands. */
+export type FrontMatter = {
+  slug?: string;
+  locale?: Lang;
+  title?: string;
+  subtitle?: string;
+  category?: string;
+  tags?: string[];
+  author?: string;
+  /** "solutions/slug", "/ar/automations/slug" or a full URL, as written. */
+  related_services?: string[];
+  focus_keyword?: string;
+  meta_title?: string;
+  meta_description?: string;
+  cover_alt?: string;
+  og_title?: string;
+  og_description?: string;
+  canonical?: string;
+  noindex?: boolean;
+  status?: PostStatus;
+  /** Cairo wall clock, "YYYY-MM-DDTHH:mm". */
+  publish_at?: string;
+  published_on?: string;
+  toc?: boolean;
+  /** Keys present but not understood, and values that could not be read. */
+  unknown: string[];
+  invalid: string[];
+};
+
+/** "a, b، c" or "[a, b]" → ["a", "b", "c"] (Arabic comma too). */
+export const splitList = (v: string) =>
+  v.replace(/^\[|\]$/g, '').split(/[,،]/).map((s) => s.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
+
+const bool = (v: string) => (/^(true|yes|on|1)$/i.test(v) ? true : /^(false|no|off|0)$/i.test(v) ? false : undefined);
+
+/** Splits "--- … ---" off the top and reads it (simple YAML: key: value, lists, # comments). */
 export function parseFrontMatter(src: string): { meta: FrontMatter; body: string } {
   const text = src.replace(/^﻿/, '').replace(/\r\n?/g, '\n');
+  const meta: FrontMatter = { unknown: [], invalid: [] };
   const m = text.match(/^---\n([\s\S]*?)\n---[ \t]*(?:\n|$)/);
-  if (!m) return { meta: {}, body: text };
+  if (!m) return { meta, body: text };
+
+  // key → raw value; a key with an empty value collects the "- item" lines under it.
   const raw: Record<string, string> = {};
+  let listKey: string | null = null;
   for (const line of m[1].split('\n')) {
+    const item = line.match(/^\s+-\s+(.*)$/) ?? line.match(/^-\s+(.*)$/);
+    if (item && listKey) { raw[listKey] = raw[listKey] ? `${raw[listKey]}, ${item[1].trim()}` : item[1].trim(); continue; }
     const kv = line.match(/^\s*([A-Za-z_][\w-]*)\s*:\s*(.*?)\s*$/);
-    if (kv) raw[kv[1].toLowerCase()] = kv[2].replace(/^["']|["']$/g, '');
+    if (!kv) continue;
+    let value = kv[2];
+    if (/^["']/.test(value)) value = value.replace(/^(["'])(.*)\1.*$/, '$2');
+    else value = value.replace(/\s+#(?:\s.*)?$/, '').trim();
+    const key = kv[1].toLowerCase().replace(/-/g, '_');
+    raw[key] = value;
+    listKey = value === '' ? key : null;
   }
-  const meta: FrontMatter = {};
+
+  const KNOWN = new Set(['slug', 'locale', 'lang', 'language', 'title', 'subtitle', 'category', 'tags', 'author', 'related_services',
+    'focus_keyword', 'keyword', 'meta_title', 'meta_description', 'cover_alt', 'og_title', 'og_description', 'canonical', 'noindex',
+    'status', 'publish_at', 'published_on', 'toc', 'page', 'url', 'path', 'placement']);
+  for (const k of Object.keys(raw)) if (!KNOWN.has(k)) meta.unknown.push(k);
+
   const page = raw.page ?? raw.url ?? raw.path;
   const pm = page?.match(/^(?:https?:\/\/[^/]+)?(\/ar)?\/blog\/([a-z0-9-]+)\/?$/);
   if (pm) { meta.slug = pm[2]; meta.locale = pm[1] ? 'ar' : 'en'; }
@@ -26,9 +79,36 @@ export function parseFrontMatter(src: string): { meta: FrontMatter; body: string
   const loc = (raw.locale ?? raw.lang ?? raw.language ?? '').toLowerCase();
   if (loc.startsWith('ar')) meta.locale = 'ar';
   else if (loc.startsWith('en')) meta.locale = 'en';
-  const kw = raw.keyword ?? raw.focus_keyword ?? raw.focus;
-  if (kw) meta.keyword = kw;
-  if (raw.title) meta.title = raw.title;
+  else if (loc) meta.invalid.push(`locale "${loc}" (use en or ar)`);
+
+  for (const k of ['title', 'subtitle', 'category', 'author', 'meta_title', 'meta_description', 'cover_alt', 'og_title', 'og_description', 'canonical'] as const) {
+    if (raw[k]) meta[k] = raw[k];
+  }
+  if (raw.focus_keyword ?? raw.keyword) meta.focus_keyword = raw.focus_keyword ?? raw.keyword;
+  if (raw.tags) meta.tags = splitList(raw.tags);
+  if (raw.related_services) meta.related_services = splitList(raw.related_services);
+  if (raw.noindex) {
+    const b = bool(raw.noindex);
+    if (b === undefined) meta.invalid.push(`noindex "${raw.noindex}"`); else meta.noindex = b;
+  }
+  if (raw.toc) {
+    const b = bool(raw.toc);
+    if (b === undefined) meta.invalid.push(`toc "${raw.toc}"`); else meta.toc = b;
+  }
+  if (raw.status) {
+    const s = raw.status.toLowerCase();
+    if (s === 'draft' || s === 'published' || s === 'scheduled') meta.status = s;
+    else meta.invalid.push(`status "${raw.status}" (use draft, scheduled or published)`);
+  }
+  if (raw.publish_at) {
+    const p = raw.publish_at.match(/^(\d{4}-\d{2}-\d{2})(?:[ T](\d{1,2}):(\d{2}))?/);
+    if (p) meta.publish_at = `${p[1]}T${(p[2] ?? '09').padStart(2, '0')}:${p[3] ?? '00'}`;
+    else meta.invalid.push(`publish_at "${raw.publish_at}" (use 2026-12-03 09:00)`);
+  }
+  if (raw.published_on) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(raw.published_on)) meta.published_on = raw.published_on;
+    else meta.invalid.push(`published_on "${raw.published_on}" (use 2026-12-03)`);
+  }
   return { meta, body: text.slice(m[0].length) };
 }
 
@@ -58,10 +138,17 @@ export function normalizeMarkdown(src: string): { body: string; title?: string }
   return { body: text, title };
 }
 
+/** A source link as stored: our own relative paths become full https://www.starsolution.ai URLs. */
+export function absoluteUrl(url: string): string {
+  const u = url.trim();
+  if (u.startsWith('/') && !u.startsWith('//')) return `${SITE_ORIGIN}${u}`;
+  return u;
+}
+
 const bare = (s: string) => s.replace(/[\p{Extended_Pictographic}\u{FE0F}\u{200D}]/gu, '').replace(/[:：]\s*$/, '').replace(/\s+/g, ' ').trim().toLowerCase();
 
-const FAQ = ['frequently asked questions', 'faq', 'faqs', 'أسئلة شائعة', 'الأسئلة الشائعة', 'اسئلة شائعة'];
-const SOURCES = ['sources', 'references', 'المصادر', 'المراجع', 'مصادر'];
+const FAQ = /^(frequently asked questions|faqs?\b|أسئلة شائعة|الأسئلة الشائعة|اسئلة شائعة|الأسئلة المتكررة)/;
+const SOURCES = /^(sources|references|المصادر|المراجع|مصادر)/;
 const SUMMARY = /^(short answer|the short answer|in short|tl;?dr|key takeaways|الإجابة|الاجابة|الخلاصة|باختصار)/;
 
 export type Detected = {
@@ -115,72 +202,90 @@ function sections(lines: string[]) {
   return out;
 }
 
-const listItems = (lines: string[]) =>
-  lines.map((l) => l.trim().match(/^(?:[-*]|\d+[.)])\s+(.*)$/)?.[1]).filter((x): x is string => !!x);
+const LIST_ITEM = /^\s*(?:[-*]|\d+[.)])\s+(.*)$/;
+
+/** One source from a list item: "[title](link)" or "title — link"; our relative links made absolute. */
+function sourceOf(item: string): PostSource | null {
+  const link = item.match(/\[([^\]]+)\]\(((?:https?:\/\/|\/)[^)\s]*)\)/);
+  if (link) {
+    const rest = item.replace(link[0], '').replace(/^[\s:–—-]+|[\s:–—-]+$/g, '').replace(/\*\*/g, '').trim();
+    const title = link[1].replace(/\*\*/g, '').trim() || rest;
+    return { title, url: absoluteUrl(link[2]) };
+  }
+  const url = item.match(/(?:https?:\/\/|(?<=\s|^)\/)[^\s)]+/)?.[0].replace(/[).,]+$/, '');
+  if (!url) return null;
+  const title = item.replace(url, '').replace(/[\s:–—-]+$/, '').replace(/^[\s:–—-]+/, '').replace(/\*\*/g, '').trim();
+  return { title: title || url, url: absoluteUrl(url) };
+}
 
 /**
- * Finds the FAQ, Sources and "Short answer" sections, and the section after
- * the FAQ that closes the article (its CTA); returns them and the body
- * without them.
+ * Finds the "Short answer" bullets, the FAQ, the Sources and the closing
+ * section after the FAQ (its CTA); returns them and the body without them.
+ * Anything else in those sections — e.g. the intro paragraph written right
+ * after the short-answer bullets — stays in the body where it was.
  */
 export function detectSections(body: string): Detected {
   const lines = body.replace(/\r\n?/g, '\n').split('\n');
   const result: Detected = { body, faq: [], sources: [], summary: [], found: [] };
-  const remove: [number, number][] = [];
+  const drop = new Set<number>();
+  const dropRange = (a: number, b: number) => { for (let i = a; i < b; i++) drop.add(i); };
   const all = sections(lines);
-  const faqIndex = all.findIndex((s) => FAQ.includes(bare(s.heading)));
+  const faqIndex = all.findIndex((s) => FAQ.test(bare(s.heading)));
 
-  for (const [index, s] of all.entries()) {
-    // The first ordinary section after the FAQ is the closing CTA.
-    const name0 = bare(s.heading);
-    if (faqIndex !== -1 && index > faqIndex && !result.cta && !SOURCES.includes(name0) && !SUMMARY.test(name0)) {
-      const inner = lines.slice(s.start + 1, s.end);
-      if (inner.join('').trim()) {
-        result.cta = ctaOf(s.heading, inner);
-        result.found.push(`"${s.heading.trim()}" (after the FAQ) → CTA block${result.cta.button_label ? ` with button "${result.cta.button_label}"` : ''}`);
-        remove.push([s.start, s.end]);
-        continue;
-      }
-    }
+  all.forEach((s, index) => {
     const name = bare(s.heading);
-    const inner = lines.slice(s.start + 1, s.end);
-    if (FAQ.includes(name) && result.faq.length === 0) {
+    const innerIdx = Array.from({ length: s.end - s.start - 1 }, (_, i) => s.start + 1 + i);
+    const inner = innerIdx.map((i) => lines[i]);
+
+    if (SUMMARY.test(name) && result.summary.length === 0) {
+      // Only the bullets move. A section written as paragraphs only becomes bullets.
+      const listIdx = innerIdx.filter((i) => LIST_ITEM.test(lines[i]));
+      if (listIdx.length) {
+        result.summary = listIdx.map((i) => lines[i].match(LIST_ITEM)![1].trim());
+        drop.add(s.start);
+        listIdx.forEach((i) => drop.add(i));
+      } else {
+        result.summary = inner.join('\n').split(/\n{2,}/).map((p) => p.replace(/\s*\n\s*/g, ' ').trim()).filter(Boolean);
+        if (result.summary.length) dropRange(s.start, s.end);
+      }
+      if (result.summary.length) result.found.push(`${result.summary.length} bullet${result.summary.length === 1 ? '' : 's'} → "Short answer in 30 seconds" box`);
+      return;
+    }
+    if (index === faqIndex && result.faq.length === 0) {
       const { faq } = splitFaq(parseMarkdown(lines.slice(s.start, s.end).join('\n')), [s.heading]);
       if (faq.length) {
         result.faq = faq;
-        result.faqTitle = s.heading;
+        result.faqTitle = s.heading.trim();
         result.found.push(`${faq.length} FAQ question${faq.length === 1 ? '' : 's'} → FAQ fields`);
-        remove.push([s.start, s.end]);
+        dropRange(s.start, s.end);
       }
-    } else if (SOURCES.includes(name) && result.sources.length === 0) {
-      const sources = listItems(inner).map((item) => {
-        const link = item.match(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/);
-        if (link) return { title: link[1].trim(), url: link[2] };
-        const url = item.match(/https?:\/\/\S+/)?.[0].replace(/[).,]+$/, '');
-        if (!url) return null;
-        const title = item.replace(url, '').replace(/[\s:–—-]+$/, '').replace(/^[\s:–—-]+/, '').trim();
-        return { title: title || url, url };
-      }).filter((x): x is PostSource => !!x);
+      return;
+    }
+    if (SOURCES.test(name) && result.sources.length === 0) {
+      const sources = inner.map((l) => l.match(LIST_ITEM)?.[1]).filter((x): x is string => !!x).map(sourceOf).filter((x): x is PostSource => !!x);
       if (sources.length) {
         result.sources = sources;
         result.found.push(`${sources.length} source${sources.length === 1 ? '' : 's'} → Sources fields`);
-        remove.push([s.start, s.end]);
+        dropRange(s.start, s.end);
       }
-    } else if (SUMMARY.test(name) && result.summary.length === 0) {
-      // Bullets; or, if the section is plain paragraphs, one bullet each.
-      const bullets = listItems(inner);
-      const items = bullets.length ? bullets : inner.join('\n').split(/\n{2,}/).map((p) => p.replace(/\s*\n\s*/g, ' ').trim()).filter(Boolean);
-      if (items.length) {
-        result.summary = items;
-        result.found.push(`${items.length} bullet${items.length === 1 ? '' : 's'} → "Short answer in 30 seconds" box`);
-        remove.push([s.start, s.end]);
-      }
+      return;
     }
-  }
+    // The first ordinary section after the FAQ is the closing CTA.
+    if (faqIndex !== -1 && index > faqIndex && !result.cta && inner.join('').trim()) {
+      result.cta = ctaOf(s.heading, inner);
+      result.found.push(`"${s.heading.trim()}" (after the FAQ) → CTA block${result.cta.button_label ? ` with button "${result.cta.button_label}"` : ''}`);
+      dropRange(s.start, s.end);
+    }
+  });
 
-  if (remove.length) {
-    const drop = new Set(remove.flatMap(([a, b]) => Array.from({ length: b - a }, (_, i) => a + i)));
+  if (drop.size) {
     result.body = lines.filter((_, i) => !drop.has(i)).join('\n').replace(/\n{3,}/g, '\n\n').trim();
   }
   return result;
+}
+
+/** "solutions/x", "/ar/solutions/x", "https://www.starsolution.ai/solutions/x" → { section, slug }. */
+export function parseServiceRef(ref: string): { section: string; slug: string } | null {
+  const m = ref.trim().replace(/^https?:\/\/[^/]+/, '').match(/^\/?(?:ar\/)?(solutions|automations|systems)\/([a-z0-9-]+)\/?$/);
+  return m ? { section: m[1], slug: m[2] } : null;
 }
